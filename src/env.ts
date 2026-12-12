@@ -5,6 +5,7 @@ import {
 	mergeOidcClients,
 	parseOidcClientsJson,
 } from "@/lib/oidc/config";
+import { parseOidcResourcesJson } from "@/lib/oidc/resources";
 import type { OidcClientConfig } from "@/lib/oidc/schemas";
 
 /**
@@ -153,6 +154,22 @@ export const serverEnv = createEnv({
 		// Use this for GitOps deployments where clients are mounted as a ConfigMap
 		// Example: '/config/oidc-clients.json'
 		OIDC_CLIENTS_FILE: z.string().optional(),
+
+		// Protected resources (RFC 8707) machine clients can get access tokens
+		// for with the client_credentials grant. JSON array; invalid input
+		// fails startup. See docs/OIDC.md "Machine clients".
+		// Example: '[{"identifier":"https://api.example.com","scopes":["api:read"]}]'
+		OIDC_RESOURCES: z
+			.string()
+			.optional()
+			.transform((val, ctx) => {
+				try {
+					return parseOidcResourcesJson(val);
+				} catch (error) {
+					ctx.addIssue({ code: "custom", message: String(error) });
+					return z.NEVER;
+				}
+			}),
 
 		// OIDC PKCE requirement (recommended for security)
 		OIDC_REQUIRE_PKCE: z

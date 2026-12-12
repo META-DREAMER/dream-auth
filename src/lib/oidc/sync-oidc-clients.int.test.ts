@@ -31,6 +31,7 @@ import {
 	vi,
 } from "vitest";
 import { hashClientSecret } from "./hash-client-secret";
+import type { OidcResource } from "./resources";
 import { type OidcClientConfig, oidcClientSchema } from "./schemas";
 
 // We need to mock the env module before importing the sync module
@@ -62,8 +63,20 @@ describe("OIDC Client Sync Integration Tests", () => {
 	const skipIfNoDb = !process.env.INTEGRATION_TEST_DB_READY;
 
 	/** Seed with the test adapter, bypassing the app's own auth singleton. */
-	const seed = (clients: OidcClientConfig[]) =>
-		ensureOidcClientsSeeded(clients, { adapter, requirePKCE: true });
+	const seed = (clients: OidcClientConfig[], resources: OidcResource[] = []) =>
+		ensureOidcClientsSeeded(clients, resources, {
+			adapter,
+			requirePKCE: true,
+		});
+
+	/** Run the sync again, as a restart (or a second pod) would. */
+	const reseed = (
+		clients: OidcClientConfig[],
+		resources: OidcResource[] = [],
+	) => {
+		_resetSeedingState();
+		return seed(clients, resources);
+	};
 
 	beforeAll(async () => {
 		if (skipIfNoDb) return;
@@ -101,11 +114,27 @@ describe("OIDC Client Sync Integration Tests", () => {
 	beforeEach(async () => {
 		if (skipIfNoDb) return;
 
+		await pool.query('DELETE FROM "oauthClientResource"');
 		await pool.query('DELETE FROM "oauthClient"');
+		await pool.query('DELETE FROM "oauthResource"');
 		_resetSeedingState();
 
 		vi.spyOn(console, "log").mockImplementation(() => {});
 		vi.spyOn(console, "error").mockImplementation(() => {});
+	});
+
+	const apiResource: OidcResource = {
+		identifier: "https://api.example.com",
+		scopes: ["api:read", "api:write"],
+	};
+
+	const machineClient: OidcClientConfig = oidcClientSchema.parse({
+		clientId: "svc",
+		name: "Service",
+		clientSecret: "machine-secret",
+		grantTypes: ["client_credentials"],
+		clientCredentialsScopes: ["api:read"],
+		resources: ["https://api.example.com"],
 	});
 
 	const validClient: OidcClientConfig = oidcClientSchema.parse({
@@ -249,16 +278,19 @@ describe("OIDC Client Sync Integration Tests", () => {
 		},
 	);
 
-	it.skipIf(skipIfNoDb)("skips seeding when no clients provided", async () => {
-		await seed([]);
+	it.skipIf(skipIfNoDb)(
+		"with no clients configured, disables the ones already seeded",
+		async () => {
+			await seed([validClient]);
+			await reseed([]);
 
-		const result = await pool.query('SELECT * FROM "oauthClient"');
-		expect(result.rows).toHaveLength(0);
-
-		expect(console.log).toHaveBeenCalledWith(
-			"[OIDC] No clients configured, skipping DB seeding",
-		);
-	});
+			const result = await pool.query(
+				'SELECT "disabled" FROM "oauthClient" WHERE "clientId" = $1',
+				["test-app"],
+			);
+			expect(result.rows).toEqual([{ disabled: true }]);
+		},
+	);
 
 	it.skipIf(skipIfNoDb)("handles public client without secret", async () => {
 		await seed([
@@ -284,7 +316,7 @@ describe("OIDC Client Sync Integration Tests", () => {
 		"writes the PKCE requirement onto the row",
 		async () => {
 			_resetSeedingState();
-			await ensureOidcClientsSeeded([validClient], {
+			await ensureOidcClientsSeeded([validClient], [], {
 				adapter,
 				requirePKCE: false,
 			});
@@ -343,6 +375,165 @@ describe("OIDC Client Sync Integration Tests", () => {
 				// Validation runs as a batch up front, so nothing was written.
 				const result = await pool.query('SELECT * FROM "oauthClient"');
 				expect(result.rows).toHaveLength(0);
+			},
+		);
+
+		it.skipIf(skipIfNoDb)(
+			"throws when a client lists a resource that is not configured",
+			async () => {
+				await expect(seed([machineClient], [])).rejects.toThrow(
+					/is not in OIDC_RESOURCES/,
+				);
+			},
+		);
+
+		it.skipIf(skipIfNoDb)(
+			"throws when a client_credentials scope is not a scope of its resources",
+			async () => {
+				await expect(
+					seed(
+						[{ ...machineClient, clientCredentialsScopes: ["other:write"] }],
+						[apiResource],
+					),
+				).rejects.toThrow(/not a scope of the client's resources/);
+			},
+		);
+	});
+
+	describe("machine clients and resources", () => {
+		const links = async () =>
+			(
+				await pool.query(
+					'SELECT "clientId", "resourceId" FROM "oauthClientResource" ORDER BY "resourceId"',
+				)
+			).rows;
+
+		it.skipIf(skipIfNoDb)(
+			"writes the resource, the client's scope ceiling and the link",
+			async () => {
+				await seed([machineClient], [apiResource]);
+
+				const resource = await adapter.findOne<Record<string, unknown>>({
+					model: "oauthResource",
+					where: [{ field: "identifier", value: apiResource.identifier }],
+				});
+				expect(resource).toMatchObject({
+					allowedScopes: apiResource.scopes,
+					disabled: false,
+				});
+
+				const client = await adapter.findOne<Record<string, unknown>>({
+					model: "oauthClient",
+					where: [{ field: "clientId", value: "svc" }],
+				});
+				expect(client).toMatchObject({
+					grantTypes: ["client_credentials"],
+					responseTypes: [],
+					redirectUris: [],
+					clientCredentialsScopes: ["api:read"],
+					scopes: [],
+				});
+
+				expect(await links()).toEqual([
+					{ clientId: "svc", resourceId: apiResource.identifier },
+				]);
+			},
+		);
+
+		it.skipIf(skipIfNoDb)(
+			"gives a sign-in client only the user scopes, never null",
+			async () => {
+				await seed([validClient], [apiResource]);
+
+				const client = await adapter.findOne<{ scopes: string[] | null }>({
+					model: "oauthClient",
+					where: [{ field: "clientId", value: "test-app" }],
+				});
+				expect(client?.scopes).toEqual([
+					"openid",
+					"profile",
+					"email",
+					"groups",
+					"offline_access",
+				]);
+			},
+		);
+
+		it.skipIf(skipIfNoDb)("is idempotent across repeated syncs", async () => {
+			await seed([machineClient, validClient], [apiResource]);
+			await reseed([machineClient, validClient], [apiResource]);
+			await reseed([machineClient, validClient], [apiResource]);
+
+			const count = async (table: string) =>
+				(await pool.query(`SELECT count(*)::int AS n FROM "${table}"`)).rows[0]
+					.n;
+			expect(await count("oauthClient")).toBe(2);
+			expect(await count("oauthResource")).toBe(1);
+			expect(await links()).toHaveLength(1);
+		});
+
+		it.skipIf(skipIfNoDb)(
+			"two concurrent syncs (two pods) leave one link",
+			async () => {
+				await Promise.all([
+					seed([machineClient], [apiResource]),
+					(async () => {
+						_resetSeedingState();
+						await seed([machineClient], [apiResource]);
+					})(),
+				]);
+				expect(await links()).toHaveLength(1);
+			},
+		);
+
+		it.skipIf(skipIfNoDb)(
+			"deletes a link the config dropped, keeps the others",
+			async () => {
+				const other: OidcResource = {
+					identifier: "https://other.example.com",
+					scopes: ["other:read"],
+				};
+				const both = {
+					...machineClient,
+					clientCredentialsScopes: ["api:read", "other:read"],
+					resources: [apiResource.identifier, other.identifier],
+				};
+				await seed([both], [apiResource, other]);
+				expect(await links()).toHaveLength(2);
+
+				await reseed([machineClient], [apiResource, other]);
+				expect(await links()).toEqual([
+					{ clientId: "svc", resourceId: apiResource.identifier },
+				]);
+			},
+		);
+
+		it.skipIf(skipIfNoDb)(
+			"disables a client and a resource removed from config, and re-enables them when restored",
+			async () => {
+				await seed([machineClient, validClient], [apiResource]);
+				await reseed([validClient], []);
+
+				const disabled = async (table: string, key: string, value: string) =>
+					(
+						await pool.query(
+							`SELECT "disabled" FROM "${table}" WHERE "${key}" = $1`,
+							[value],
+						)
+					).rows[0].disabled;
+				expect(await disabled("oauthClient", "clientId", "svc")).toBe(true);
+				expect(await disabled("oauthClient", "clientId", "test-app")).toBe(
+					false,
+				);
+				expect(
+					await disabled("oauthResource", "identifier", apiResource.identifier),
+				).toBe(true);
+
+				await reseed([machineClient, validClient], [apiResource]);
+				expect(await disabled("oauthClient", "clientId", "svc")).toBe(false);
+				expect(
+					await disabled("oauthResource", "identifier", apiResource.identifier),
+				).toBe(false);
 			},
 		);
 	});

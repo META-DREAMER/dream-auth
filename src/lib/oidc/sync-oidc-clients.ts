@@ -2,7 +2,14 @@
  * OIDC Client DB Seeding Module
  *
  * Persists the OIDC clients from configuration (`OIDC_CLIENTS`,
- * `OIDC_CLIENTS_FILE`) into the `oauthClient` table.
+ * `OIDC_CLIENTS_FILE`) into the `oauthClient` table, and the protected
+ * resources (`OIDC_RESOURCES`) into `oauthResource`, linking each client to
+ * the resources it lists in `oauthClientResource`.
+ *
+ * Configuration is the source of truth, so a sync also revokes: a client or
+ * resource that is no longer configured is disabled, and a link the config no
+ * longer lists is deleted. Disabling (rather than deleting) keeps the row's
+ * history and is undone by putting the entry back in the config.
  *
  * Since Better Auth 1.7 this is the *only* way to register a config-driven
  * client: `@better-auth/oauth-provider` dropped the `trustedClients` option
@@ -17,10 +24,13 @@
 
 import { serverEnv } from "@/env";
 import { hashClientSecret } from "./hash-client-secret";
+import { type OidcResource, USER_SCOPES } from "./resources";
 import type { OidcClientConfig } from "./schemas";
 
 /** The model name of the client table (`oauthApplication` before 1.7). */
 export const OAUTH_CLIENT_MODEL = "oauthClient";
+export const OAUTH_RESOURCE_MODEL = "oauthResource";
+export const OAUTH_CLIENT_RESOURCE_MODEL = "oauthClientResource";
 
 type Where = { field: string; value: unknown };
 
@@ -32,6 +42,7 @@ type Where = { field: string; value: unknown };
  */
 export interface OidcSeedAdapter {
 	findOne<T>(data: { model: string; where: Where[] }): Promise<T | null>;
+	findMany<T>(data: { model: string; where?: Where[] }): Promise<T[]>;
 	create<T extends Record<string, unknown>>(data: {
 		model: string;
 		data: Record<string, unknown>;
@@ -41,6 +52,7 @@ export interface OidcSeedAdapter {
 		where: Where[];
 		update: Record<string, unknown>;
 	}): Promise<T | null>;
+	delete(data: { model: string; where: Where[] }): Promise<void>;
 }
 
 /**
@@ -62,7 +74,10 @@ class OidcClientValidationError extends Error {
  *
  * @throws OidcClientValidationError if validation fails
  */
-function validateOidcClientForDb(client: OidcClientConfig): void {
+function validateOidcClientForDb(
+	client: OidcClientConfig,
+	resources: OidcResource[],
+): void {
 	if (!client.clientId || client.clientId.trim() === "") {
 		throw new OidcClientValidationError(
 			client.clientId || "(empty)",
@@ -79,7 +94,9 @@ function validateOidcClientForDb(client: OidcClientConfig): void {
 		);
 	}
 
-	if (!client.redirectURLs || client.redirectURLs.length === 0) {
+	const authorizationCode = client.grantTypes.includes("authorization_code");
+
+	if (authorizationCode && !client.redirectURLs?.length) {
 		throw new OidcClientValidationError(
 			client.clientId,
 			"redirectURLs",
@@ -87,7 +104,7 @@ function validateOidcClientForDb(client: OidcClientConfig): void {
 		);
 	}
 
-	for (const url of client.redirectURLs) {
+	for (const url of client.redirectURLs ?? []) {
 		try {
 			new URL(url);
 		} catch {
@@ -115,11 +132,36 @@ function validateOidcClientForDb(client: OidcClientConfig): void {
 		);
 	}
 
-	if (!client.responseTypes || client.responseTypes.length === 0) {
+	if (authorizationCode && !client.responseTypes?.length) {
 		throw new OidcClientValidationError(
 			client.clientId,
 			"responseTypes",
-			"At least one response type is required",
+			"At least one response type is required for authorization_code flow",
+		);
+	}
+
+	// A client can only be linked to a configured resource, and may only hold
+	// client_credentials scopes that one of its resources accepts.
+	const allowed = new Set<string>();
+	for (const identifier of client.resources) {
+		const resource = resources.find((r) => r.identifier === identifier);
+		if (!resource) {
+			throw new OidcClientValidationError(
+				client.clientId,
+				"resources",
+				`resource ${identifier} is not in OIDC_RESOURCES`,
+			);
+		}
+		for (const scope of resource.scopes) allowed.add(scope);
+	}
+	const unscoped = client.clientCredentialsScopes.filter(
+		(scope) => !allowed.has(scope),
+	);
+	if (unscoped.length > 0) {
+		throw new OidcClientValidationError(
+			client.clientId,
+			"clientCredentialsScopes",
+			`not a scope of the client's resources: ${unscoped.join(", ")}`,
 		);
 	}
 }
@@ -136,6 +178,7 @@ export function toOauthClientRow(
 	options: { requirePKCE: boolean },
 ): Record<string, unknown> {
 	const now = new Date();
+	const authorizationCode = client.grantTypes.includes("authorization_code");
 
 	return {
 		clientId: client.clientId,
@@ -144,7 +187,7 @@ export function toOauthClientRow(
 			: null,
 		name: client.name,
 		icon: client.icon ?? null,
-		redirectUris: client.redirectURLs,
+		redirectUris: client.redirectURLs ?? [],
 		grantTypes: client.grantTypes,
 		responseTypes: client.responseTypes,
 		applicationType: client.applicationType,
@@ -156,8 +199,12 @@ export function toOauthClientRow(
 		requirePKCE: client.requirePKCE ?? options.requirePKCE,
 		// A real JSON column since 1.7 - pass the object, not a JSON string.
 		metadata: client.metadata ?? null,
-		// `null` means "every scope the provider supports".
-		scopes: client.scopes ?? null,
+		// Never `null`: the plugin reads that as "every scope the provider
+		// supports", which includes resource scopes, and grants all of them to
+		// an authorize request that names no scope. A user sign-in can only
+		// ever reach user scopes; a machine-only client gets none.
+		scopes: client.scopes ?? (authorizationCode ? [...USER_SCOPES] : []),
+		clientCredentialsScopes: client.clientCredentialsScopes,
 		userId: client.userId ?? null,
 		createdAt: now,
 		updatedAt: now,
@@ -186,41 +233,130 @@ function isUniqueViolation(error: unknown): boolean {
 }
 
 /**
- * Insert or update one client row.
+ * Insert or update one row by its unique key.
  *
  * Two pods can race on first boot, so a unique-key violation on insert falls
  * back to an update rather than failing startup.
  */
-async function upsertOidcClient(
+async function upsertRow(
 	adapter: OidcSeedAdapter,
-	client: OidcClientConfig,
-	options: { requirePKCE: boolean },
+	model: string,
+	where: Where[],
+	row: Record<string, unknown>,
 ): Promise<void> {
-	const row = toOauthClientRow(client, options);
-	const where: Where[] = [{ field: "clientId", value: client.clientId }];
-
-	const existing = await adapter.findOne<{ id: string }>({
-		model: OAUTH_CLIENT_MODEL,
-		where,
-	});
+	const existing = await adapter.findOne<{ id: string }>({ model, where });
 
 	if (existing) {
-		await adapter.update({
-			model: OAUTH_CLIENT_MODEL,
-			where,
-			update: toUpdatePayload(row),
-		});
+		await adapter.update({ model, where, update: toUpdatePayload(row) });
 		return;
 	}
 
 	try {
-		await adapter.create({ model: OAUTH_CLIENT_MODEL, data: row });
+		await adapter.create({ model, data: row });
 	} catch (error) {
 		if (!isUniqueViolation(error)) throw error;
+		await adapter.update({ model, where, update: toUpdatePayload(row) });
+	}
+}
+
+/**
+ * Build the `oauthResource` row for a configured resource.
+ *
+ * Mirrors the plugin's own resource seeding in `"overwrite"` mode: every
+ * policy column the config does not set is reset, so the row is exactly what
+ * the config says. The sync writes these rows itself (the plugin's
+ * `resources` option is unset) so they exist before the client links that
+ * reference them, including on a fresh database.
+ */
+export function toOauthResourceRow(
+	resource: OidcResource,
+): Record<string, unknown> {
+	const now = new Date();
+	return {
+		identifier: resource.identifier,
+		name: resource.name ?? resource.identifier,
+		allowedScopes: resource.scopes,
+		accessTokenTtl: null,
+		refreshTokenTtl: null,
+		signingAlgorithm: null,
+		signingKeyId: null,
+		customClaims: null,
+		dpopBoundAccessTokensRequired: false,
+		disabled: false,
+		metadata: null,
+		createdAt: now,
+		updatedAt: now,
+	};
+}
+
+/** Disable every row of `model` whose `keyField` is not in `keep`. */
+async function disableUnconfigured(
+	adapter: OidcSeedAdapter,
+	model: string,
+	keyField: string,
+	keep: ReadonlySet<string>,
+): Promise<string[]> {
+	const rows = await adapter.findMany<Record<string, unknown>>({ model });
+	const stale = rows
+		.filter((row) => !row.disabled && !keep.has(String(row[keyField])))
+		.map((row) => String(row[keyField]));
+	for (const key of stale) {
 		await adapter.update({
-			model: OAUTH_CLIENT_MODEL,
-			where,
-			update: toUpdatePayload(row),
+			model,
+			where: [{ field: keyField, value: key }],
+			update: { disabled: true, updatedAt: new Date() },
+		});
+	}
+	return stale;
+}
+
+function logDisabled(kind: string, keys: string[]): void {
+	if (keys.length === 0) return;
+	console.log(
+		`[OIDC] Disabled ${keys.length} ${kind}(s) no longer in config: ${keys.join(", ")}`,
+	);
+}
+
+/**
+ * Make a client's `oauthClientResource` links exactly its `resources`:
+ * create the missing ones, delete the ones the config dropped.
+ */
+async function syncClientResourceLinks(
+	adapter: OidcSeedAdapter,
+	client: OidcClientConfig,
+): Promise<void> {
+	const links = await adapter.findMany<{ resourceId: string }>({
+		model: OAUTH_CLIENT_RESOURCE_MODEL,
+		where: [{ field: "clientId", value: client.clientId }],
+	});
+	const linked = new Set(links.map((link) => link.resourceId));
+	const wanted = new Set(client.resources);
+
+	for (const resourceId of wanted) {
+		if (linked.has(resourceId)) continue;
+		try {
+			await adapter.create({
+				model: OAUTH_CLIENT_RESOURCE_MODEL,
+				data: {
+					clientId: client.clientId,
+					resourceId,
+					createdAt: new Date(),
+				},
+			});
+		} catch (error) {
+			// Another pod linked the same pair first.
+			if (!isUniqueViolation(error)) throw error;
+		}
+	}
+
+	for (const resourceId of linked) {
+		if (wanted.has(resourceId)) continue;
+		await adapter.delete({
+			model: OAUTH_CLIENT_RESOURCE_MODEL,
+			where: [
+				{ field: "clientId", value: client.clientId },
+				{ field: "resourceId", value: resourceId },
+			],
 		});
 	}
 }
@@ -244,16 +380,21 @@ async function getAppAdapter(): Promise<OidcSeedAdapter> {
 }
 
 /**
- * Ensure all configured OIDC clients are seeded into the database.
- * This function is idempotent and safe to call multiple times.
+ * Sync the configured OIDC clients and resources into the database.
+ * Idempotent and safe to call multiple times.
  *
- * Must run after the Better Auth migrations have created `oauthClient`.
+ * Runs even with no clients configured, so that removing the last client
+ * still revokes it.
  *
- * @param clients - Array of OIDC client configurations to seed
+ * Must run after the Better Auth migrations have created the tables.
+ *
+ * @param clients - OIDC client configurations (`OIDC_CLIENTS*`)
+ * @param resources - Protected resources (`OIDC_RESOURCES`)
  * @param overrides - Test seam for the adapter and the PKCE default
  */
 export async function ensureOidcClientsSeeded(
 	clients: OidcClientConfig[],
+	resources: OidcResource[] = [],
 	overrides?: { adapter?: OidcSeedAdapter; requirePKCE?: boolean },
 ): Promise<void> {
 	// Return existing promise if seeding is already in progress or complete
@@ -261,19 +402,14 @@ export async function ensureOidcClientsSeeded(
 		return seedingPromise;
 	}
 
-	// Skip if no clients configured
-	if (!clients || clients.length === 0) {
-		console.log("[OIDC] No clients configured, skipping DB seeding");
-		seedingPromise = Promise.resolve();
-		return seedingPromise;
-	}
-
-	seedingPromise = performSeeding(clients, overrides).catch((error) => {
-		// Clear cache on failure so retries can attempt seeding again
-		// This handles the case where seeding fails before migrations run
-		seedingPromise = null;
-		throw error;
-	});
+	seedingPromise = performSeeding(clients, resources, overrides).catch(
+		(error) => {
+			// Clear cache on failure so retries can attempt seeding again
+			// This handles the case where seeding fails before migrations run
+			seedingPromise = null;
+			throw error;
+		},
+	);
 	return seedingPromise;
 }
 
@@ -282,6 +418,7 @@ export async function ensureOidcClientsSeeded(
  */
 async function performSeeding(
 	clients: OidcClientConfig[],
+	resources: OidcResource[],
 	overrides?: { adapter?: OidcSeedAdapter; requirePKCE?: boolean },
 ): Promise<void> {
 	// Log client IDs but NEVER log secrets
@@ -293,7 +430,7 @@ async function performSeeding(
 	const validationErrors: OidcClientValidationError[] = [];
 	for (const client of clients) {
 		try {
-			validateOidcClientForDb(client);
+			validateOidcClientForDb(client, resources);
 		} catch (e) {
 			if (e instanceof OidcClientValidationError) {
 				validationErrors.push(e);
@@ -323,16 +460,46 @@ async function performSeeding(
 	const requirePKCE = overrides?.requirePKCE ?? serverEnv.OIDC_REQUIRE_PKCE;
 
 	try {
-		for (const client of clients) {
-			await upsertOidcClient(adapter, client, { requirePKCE });
+		// Resources first: links reference them.
+		for (const resource of resources) {
+			await upsertRow(
+				adapter,
+				OAUTH_RESOURCE_MODEL,
+				[{ field: "identifier", value: resource.identifier }],
+				toOauthResourceRow(resource),
+			);
 		}
+		for (const client of clients) {
+			await upsertRow(
+				adapter,
+				OAUTH_CLIENT_MODEL,
+				[{ field: "clientId", value: client.clientId }],
+				toOauthClientRow(client, { requirePKCE }),
+			);
+			await syncClientResourceLinks(adapter, client);
+		}
+
+		const revokedClients = await disableUnconfigured(
+			adapter,
+			OAUTH_CLIENT_MODEL,
+			"clientId",
+			new Set(clientIds),
+		);
+		const revokedResources = await disableUnconfigured(
+			adapter,
+			OAUTH_RESOURCE_MODEL,
+			"identifier",
+			new Set(resources.map((r) => r.identifier)),
+		);
+		logDisabled("client", revokedClients);
+		logDisabled("resource", revokedResources);
 	} catch (error) {
 		console.error("[OIDC] Failed to seed clients to database:", error);
 		throw error;
 	}
 
 	console.log(
-		`[OIDC] Successfully seeded ${clients.length} client(s) to database`,
+		`[OIDC] Successfully seeded ${clients.length} client(s) and ${resources.length} resource(s) to database`,
 	);
 }
 

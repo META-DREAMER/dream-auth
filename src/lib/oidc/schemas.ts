@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isUserScope, USER_SCOPES } from "./resources";
 
 /**
  * OIDC Registration `application_type`.
@@ -97,10 +98,10 @@ export const oidcClientSchema = z
 		// Required fields
 		clientId: z.string().min(1),
 		name: z.string().min(1),
-		redirectURLs: z.array(z.string().url()).min(1, {
-			message:
-				"At least one redirect URL is required for authorization_code flow",
-		}),
+
+		// Required when `grantTypes` includes `authorization_code` (checked
+		// below). A machine client with only `client_credentials` has none.
+		redirectURLs: z.array(z.string().url()).optional(),
 
 		// 1.7 client metadata. Optional here and resolved from `type` when
 		// omitted, so legacy configs stay valid.
@@ -116,10 +117,21 @@ export const oidcClientSchema = z
 			.array(oidcGrantTypeSchema)
 			.min(1)
 			.default(["authorization_code", "refresh_token"]),
-		responseTypes: z.array(z.literal("code")).min(1).default(["code"]),
+		// Defaults to `["code"]` with `authorization_code`, `[]` without it.
+		responseTypes: z.array(z.literal("code")).optional(),
 
-		// Scopes this client may request. Defaults to the provider's scope list.
+		// User scopes this client may request in a sign-in. Defaults to all of
+		// them; resource scopes are never allowed here (see USER_SCOPES).
 		scopes: z.array(z.string().min(1)).optional(),
+
+		// Scopes a `client_credentials` token may carry: the ceiling, and the
+		// default when the token request names none. Each must be a scope of
+		// one of `resources` (checked at seeding, against OIDC_RESOURCES).
+		clientCredentialsScopes: z.array(z.string().min(1)).default([]),
+
+		// Protected resources (RFC 8707) this client may request tokens for, by
+		// identifier. Each must be in OIDC_RESOURCES; seeding links the client.
+		resources: z.array(z.string().url()).default([]),
 
 		// Secret is optional for public clients using PKCE
 		clientSecret: z.string().min(1).optional(),
@@ -137,21 +149,80 @@ export const oidcClientSchema = z
 	})
 	.transform((client) => {
 		const legacy = legacyTypeToClientMetadata(client.type ?? "web");
+		const authorizationCode = client.grantTypes.includes("authorization_code");
 		return {
 			...client,
 			applicationType: client.applicationType ?? legacy.applicationType,
 			tokenEndpointAuthMethod:
 				client.tokenEndpointAuthMethod ?? legacy.tokenEndpointAuthMethod,
+			responseTypes:
+				client.responseTypes ?? (authorizationCode ? ["code" as const] : []),
 		};
 	})
-	.refine(
-		(data) =>
-			data.tokenEndpointAuthMethod === "none" || Boolean(data.clientSecret),
-		{
-			message:
+	.superRefine((data, ctx) => {
+		const issue = (path: string, message: string) =>
+			ctx.addIssue({ code: "custom", path: [path], message });
+
+		if (data.tokenEndpointAuthMethod !== "none" && !data.clientSecret) {
+			issue(
+				"clientSecret",
 				'clientSecret is required unless tokenEndpointAuthMethod is "none"',
-			path: ["clientSecret"],
-		},
-	);
+			);
+		}
+
+		if (data.grantTypes.includes("authorization_code")) {
+			if (!data.redirectURLs?.length) {
+				issue(
+					"redirectURLs",
+					"At least one redirect URL is required for authorization_code flow",
+				);
+			}
+			if (data.responseTypes.length === 0) {
+				issue(
+					"responseTypes",
+					'responseTypes must include "code" for authorization_code flow',
+				);
+			}
+		}
+
+		const clientCredentials = data.grantTypes.includes("client_credentials");
+		if (clientCredentials && data.tokenEndpointAuthMethod === "none") {
+			issue(
+				"tokenEndpointAuthMethod",
+				"public clients cannot use the client_credentials grant",
+			);
+		}
+		if (clientCredentials && data.clientCredentialsScopes.length === 0) {
+			issue(
+				"clientCredentialsScopes",
+				"the client_credentials grant needs at least one clientCredentialsScopes entry",
+			);
+		}
+		if (!clientCredentials && data.clientCredentialsScopes.length > 0) {
+			issue(
+				"clientCredentialsScopes",
+				"clientCredentialsScopes requires the client_credentials grant",
+			);
+		}
+		const userScopes = data.clientCredentialsScopes.filter(isUserScope);
+		if (userScopes.length > 0) {
+			issue(
+				"clientCredentialsScopes",
+				`user scopes cannot be client_credentials scopes: ${userScopes.join(", ")}`,
+			);
+		}
+		const notUserScopes = (data.scopes ?? []).filter(
+			(scope) => !isUserScope(scope),
+		);
+		if (notUserScopes.length > 0) {
+			issue(
+				"scopes",
+				`scopes holds user scopes only (${USER_SCOPES.join(", ")}); grant resource scopes through clientCredentialsScopes: ${notUserScopes.join(", ")}`,
+			);
+		}
+		if (data.resources.length > 0 && !clientCredentials) {
+			issue("resources", "resources requires the client_credentials grant");
+		}
+	});
 
 export type OidcClientConfig = z.infer<typeof oidcClientSchema>;

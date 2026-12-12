@@ -62,6 +62,9 @@ the first thing to check.
 - A unique-key violation on insert (two pods racing on first boot) falls back
   to an update rather than failing startup
 - Singleton promise ensures seeding only runs once per process
+- Also writes `OIDC_RESOURCES` to `oauthResource` and each client's
+  `resources` to `oauthClientResource`, and disables clients/resources no
+  longer in config (see [Machine clients](#machine-clients))
 
 ### 4. Environment configuration (`src/env.ts`)
 
@@ -74,6 +77,63 @@ the first thing to check.
 - `jwt()` must come before `oauthProvider()`
 - `cachedTrustedClients` is the set of configured client IDs
 - `customIdTokenClaims` / `customUserInfoClaims` supply the `groups` claim
+
+## Machine clients
+
+A service can get an access token for an API with the `client_credentials`
+grant, with no user involved. The API is a protected resource (RFC 8707),
+declared in `OIDC_RESOURCES`:
+
+```json
+[{ "identifier": "https://api.example.com", "scopes": ["api:read", "api:write"] }]
+```
+
+and the client lists the resource and the scopes it may hold:
+
+```json
+{
+  "clientId": "my-service",
+  "name": "My service",
+  "clientSecret": "...",
+  "grantTypes": ["client_credentials"],
+  "clientCredentialsScopes": ["api:read"],
+  "resources": ["https://api.example.com"]
+}
+```
+
+No `redirectURLs` are needed. The service calls `POST /api/auth/oauth2/token`
+with `grant_type=client_credentials`, `resource=<identifier>` and optionally
+`scope` (default: all of `clientCredentialsScopes`). It gets an EdDSA JWT with
+header `typ: at+jwt`, `aud` = the resource, `sub`/`client_id` = the client,
+valid for `accessTokenExpiresIn` (1 h). The API verifies it offline against
+`/api/auth/jwks`, checking issuer, audience, `typ` and `alg` (see
+`src/lib/oidc/machine-clients.int.test.ts`).
+
+**Always send `resource`.** Without it Better Auth returns an opaque token
+that a JWT verifier cannot accept.
+
+Rules (enforced in `schemas.ts`, `resources.ts` and the sync):
+
+- Resource scopes are machine-only. A sign-in client's `scopes` may hold only
+  the user scopes (`openid profile email groups offline_access`); its row
+  always stores an explicit list, because `null` would mean "every provider
+  scope" to the plugin. User scopes cannot be `clientCredentialsScopes`.
+- A client may only list configured resources, and only scopes those
+  resources accept. Linking is enforced per client (`enforcePerClientResources`).
+- Clients and resources are config-owned. The HTTP client-management
+  endpoints (`/oauth2/create-client` etc.) refuse every session, so a user
+  cannot register a client of their own.
+
+In production an invalid `OIDC_CLIENTS`/`OIDC_CLIENTS_FILE` entry fails
+startup rather than being skipped, since a skipped client would be disabled.
+Note for upgrades: a sign-in client whose `scopes` lists anything other than
+the user scopes is now invalid.
+
+**Revocation** is a config change plus a restart. The sync disables clients
+and resources that are no longer configured, deletes resource links the
+config dropped, and rewrites scope ceilings. Putting the entry back re-enables
+it. Tokens already issued stay valid until they expire (at most 1 h); there
+is no revocation list for JWT access tokens.
 
 ## Claims
 
