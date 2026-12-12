@@ -42,7 +42,13 @@ type Where = { field: string; value: unknown };
  */
 export interface OidcSeedAdapter {
 	findOne<T>(data: { model: string; where: Where[] }): Promise<T | null>;
-	findMany<T>(data: { model: string; where?: Where[] }): Promise<T[]>;
+	findMany<T>(data: {
+		model: string;
+		where?: Where[];
+		limit?: number;
+		offset?: number;
+		sortBy?: { field: string; direction: "asc" | "desc" };
+	}): Promise<T[]>;
 	create<T extends Record<string, unknown>>(data: {
 		model: string;
 		data: Record<string, unknown>;
@@ -289,6 +295,41 @@ export function toOauthResourceRow(
 	};
 }
 
+/** Rows per `findMany` page when reading a whole table. */
+const FIND_ALL_PAGE_SIZE = 100;
+
+/**
+ * Read every row of `model` matching `where`.
+ *
+ * The adapter's `findMany` returns at most `defaultFindManyLimit` rows (100
+ * unless configured) when no limit is passed, so a single call silently
+ * truncates. Revocation decides what to disable or delete from what it does
+ * *not* see, so it has to see every row: this pages in a stable order (the
+ * unique `id`) until a short page, and throws rather than return a partial
+ * result. Nothing is mutated until the read is complete.
+ */
+async function findAll<T extends { id: string }>(
+	adapter: OidcSeedAdapter,
+	model: string,
+	where?: Where[],
+): Promise<T[]> {
+	const rows: T[] = [];
+	for (;;) {
+		const batch = await adapter.findMany<T>({
+			model,
+			where,
+			limit: FIND_ALL_PAGE_SIZE,
+			offset: rows.length,
+			sortBy: { field: "id", direction: "asc" },
+		});
+		if (rows.length && batch.length && rows.at(-1)?.id === batch.at(-1)?.id) {
+			throw new Error(`[OIDC] Repeated page while reading ${model}`);
+		}
+		rows.push(...batch);
+		if (batch.length < FIND_ALL_PAGE_SIZE) return rows;
+	}
+}
+
 /** Disable every row of `model` whose `keyField` is not in `keep`. */
 async function disableUnconfigured(
 	adapter: OidcSeedAdapter,
@@ -296,7 +337,10 @@ async function disableUnconfigured(
 	keyField: string,
 	keep: ReadonlySet<string>,
 ): Promise<string[]> {
-	const rows = await adapter.findMany<Record<string, unknown>>({ model });
+	const rows = await findAll<Record<string, unknown> & { id: string }>(
+		adapter,
+		model,
+	);
 	const stale = rows
 		.filter((row) => !row.disabled && !keep.has(String(row[keyField])))
 		.map((row) => String(row[keyField]));
@@ -325,10 +369,11 @@ async function syncClientResourceLinks(
 	adapter: OidcSeedAdapter,
 	client: OidcClientConfig,
 ): Promise<void> {
-	const links = await adapter.findMany<{ resourceId: string }>({
-		model: OAUTH_CLIENT_RESOURCE_MODEL,
-		where: [{ field: "clientId", value: client.clientId }],
-	});
+	const links = await findAll<{ id: string; resourceId: string }>(
+		adapter,
+		OAUTH_CLIENT_RESOURCE_MODEL,
+		[{ field: "clientId", value: client.clientId }],
+	);
 	const linked = new Set(links.map((link) => link.resourceId));
 	const wanted = new Set(client.resources);
 
