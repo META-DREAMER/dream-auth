@@ -14,6 +14,42 @@ vi.mock("node:fs", () => ({
 }));
 
 describe("parseOidcClientsJson", () => {
+	describe("in production, invalid input fails instead of dropping clients", () => {
+		const valid = {
+			clientId: "app",
+			name: "App",
+			clientSecret: "s",
+			redirectURLs: ["https://app.example.com/cb"],
+		};
+
+		it.each([
+			["invalid JSON", "["],
+			["a non-array", JSON.stringify(valid)],
+			["one invalid entry", JSON.stringify([valid, { clientId: "x" }])],
+		])("throws on %s", (_name, value) => {
+			vi.stubEnv("NODE_ENV", "production");
+			vi.spyOn(console, "error").mockImplementation(() => {});
+			try {
+				expect(() => parseOidcClientsJson(value, "OIDC_CLIENTS")).toThrow(
+					/invalid client config/,
+				);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+
+		it("accepts a fully valid list", () => {
+			vi.stubEnv("NODE_ENV", "production");
+			try {
+				expect(
+					parseOidcClientsJson(JSON.stringify([valid]), "OIDC_CLIENTS"),
+				).toHaveLength(1);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+	});
+
 	const validClient = {
 		clientId: "app1",
 		name: "App One",

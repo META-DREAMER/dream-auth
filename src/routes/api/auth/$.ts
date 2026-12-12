@@ -16,7 +16,10 @@ async function ensureOidcReady(): Promise<void> {
 	if (oidcReady || !serverEnv.ENABLE_OIDC_PROVIDER) {
 		return;
 	}
-	await ensureOidcClientsSeeded(serverEnvWithOidc.OIDC_CLIENTS);
+	await ensureOidcClientsSeeded(
+		serverEnvWithOidc.OIDC_CLIENTS,
+		serverEnv.OIDC_RESOURCES ?? [],
+	);
 	oidcReady = true;
 }
 

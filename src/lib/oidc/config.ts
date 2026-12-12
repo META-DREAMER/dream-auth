@@ -4,17 +4,33 @@ import { oidcClientSchema } from "./schemas";
 
 /**
  * Parse OIDC clients from a JSON string.
- * Returns an empty array on error (with logging).
+ *
+ * Outside production, returns the valid clients and logs the rest. In
+ * production any invalid input fails startup: the sync disables clients that
+ * are not configured, so a silently dropped entry would revoke that client.
  */
 export function parseOidcClientsJson(
 	val: string,
 	source: string,
 ): OidcClientConfig[] {
+	const clients = parseOidcClientsJsonLenient(val, source);
+	if (clients.rejected && process.env.NODE_ENV === "production") {
+		throw new Error(
+			`[OIDC] ${source} has invalid client config (see the errors above)`,
+		);
+	}
+	return clients.valid;
+}
+
+function parseOidcClientsJsonLenient(
+	val: string,
+	source: string,
+): { valid: OidcClientConfig[]; rejected: boolean } {
 	try {
 		const parsed = JSON.parse(val);
 		if (!Array.isArray(parsed)) {
 			console.error(`[OIDC] ${source} must be a JSON array`);
-			return [];
+			return { valid: [], rejected: true };
 		}
 		const validated = parsed.map((client, index) => {
 			const result = oidcClientSchema.safeParse(client);
@@ -27,10 +43,11 @@ export function parseOidcClientsJson(
 			}
 			return result.data;
 		});
-		return validated.filter((c): c is OidcClientConfig => c !== null);
+		const valid = validated.filter((c): c is OidcClientConfig => c !== null);
+		return { valid, rejected: valid.length !== parsed.length };
 	} catch (e) {
 		console.error(`[OIDC] Failed to parse ${source}:`, e);
-		return [];
+		return { valid: [], rejected: true };
 	}
 }
 

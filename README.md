@@ -127,6 +127,7 @@ docker-compose up -d
 | `ENABLE_OIDC_PROVIDER` | No       | Enable OIDC provider (default: `false`)        |
 | `OIDC_CLIENTS`         | No       | JSON array of OIDC client configs              |
 | `OIDC_CLIENTS_FILE`    | No       | Path to OIDC clients JSON file (for GitOps)    |
+| `OIDC_RESOURCES`       | No       | JSON array of protected resources for machine clients ([docs/OIDC.md](docs/OIDC.md#machine-clients)) |
 | `OIDC_REQUIRE_PKCE`    | No       | Enforce PKCE for OIDC (default: `true`)        |
 | `EMAIL_PROVIDER`       | No       | `log` or `cloudflare` (default: `log`)         |
 | `EMAIL_FROM`           | No       | Sender address (default: a non-routable stub)  |

@@ -25,6 +25,7 @@ import { createDbGroupsLookup, getGroupsClaim } from "@/lib/oidc/groups-claim";
 import { hashClientSecret } from "@/lib/oidc/hash-client-secret";
 import { buildAllowInsecureRedirectUri } from "@/lib/oidc/insecure-redirect";
 import { buildJwtPluginOptions } from "@/lib/oidc/issuer";
+import { buildOauthProviderAccessOptions } from "@/lib/oidc/resources";
 import { createOrganizationPolicy } from "@/lib/org-policy";
 import {
 	isSignupAllowed,
@@ -281,8 +282,11 @@ export const auth = betterAuth({
 						codeExpiresIn: 600, // 10 minutes
 						accessTokenExpiresIn: 3600, // 1 hour
 						refreshTokenExpiresIn: 604800, // 7 days
-						// Supported scopes - includes 'groups' for org membership claims
-						scopes: ["openid", "profile", "email", "groups", "offline_access"],
+						// Supported scopes (user scopes, including 'groups' for org
+						// membership claims, plus OIDC_RESOURCES scopes for machine
+						// clients), and the lock on HTTP client management. See
+						// src/lib/oidc/resources.ts.
+						...buildOauthProviderAccessOptions(serverEnv.OIDC_RESOURCES ?? []),
 						// Secrets are never stored in plain text since 1.7. The seeder in
 						// sync-oidc-clients.ts hashes with the same function, so a seeded
 						// row verifies against the secret the downstream app sends.

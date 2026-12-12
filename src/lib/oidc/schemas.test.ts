@@ -97,7 +97,7 @@ describe("oidcClientSchema", () => {
 			).toThrow();
 		});
 
-		it("requires at least one redirect URL", () => {
+		it("requires at least one redirect URL for authorization_code", () => {
 			expect(() =>
 				oidcClientSchema.parse({ ...validWebClient, redirectURLs: [] }),
 			).toThrow(/At least one redirect URL/);
@@ -313,6 +313,91 @@ describe("oidcClientSchema", () => {
 					grantTypes: ["implicit"],
 				}),
 			).toThrow();
+		});
+	});
+
+	describe("machine clients (client_credentials)", () => {
+		const machine = {
+			clientId: "svc",
+			name: "Service",
+			clientSecret: "machine-secret",
+			grantTypes: ["client_credentials"],
+			clientCredentialsScopes: ["api:read"],
+			resources: ["https://api.example.com"],
+		};
+
+		it("needs no redirect URL and gets no response types", () => {
+			const result = oidcClientSchema.parse(machine);
+			expect(result.redirectURLs).toBeUndefined();
+			expect(result.responseTypes).toEqual([]);
+			expect(result.clientCredentialsScopes).toEqual(["api:read"]);
+			expect(result.resources).toEqual(["https://api.example.com"]);
+		});
+
+		it("still requires a redirect URL once authorization_code is added", () => {
+			expect(() =>
+				oidcClientSchema.parse({
+					...machine,
+					grantTypes: ["client_credentials", "authorization_code"],
+				}),
+			).toThrow(/At least one redirect URL/);
+		});
+
+		it("requires a secret: public clients cannot use the grant", () => {
+			expect(() =>
+				oidcClientSchema.parse({
+					...machine,
+					clientSecret: undefined,
+					tokenEndpointAuthMethod: "none",
+				}),
+			).toThrow(/public clients cannot use the client_credentials grant/);
+		});
+
+		it("requires at least one client_credentials scope", () => {
+			expect(() =>
+				oidcClientSchema.parse({ ...machine, clientCredentialsScopes: [] }),
+			).toThrow(/at least one clientCredentialsScopes/);
+		});
+
+		it.each([
+			"openid",
+			"profile",
+			"email",
+			"groups",
+			"offline_access",
+		])("refuses the user scope %s as a client_credentials scope", (scope) => {
+			expect(() =>
+				oidcClientSchema.parse({
+					...machine,
+					clientCredentialsScopes: [scope],
+				}),
+			).toThrow(/user scopes cannot be client_credentials scopes/);
+		});
+
+		it("refuses client_credentials scopes or resources without the grant", () => {
+			expect(() =>
+				oidcClientSchema.parse({
+					...validWebClient,
+					clientCredentialsScopes: ["api:read"],
+				}),
+			).toThrow(/requires the client_credentials grant/);
+			expect(() =>
+				oidcClientSchema.parse({
+					...validWebClient,
+					resources: ["https://api.example.com"],
+				}),
+			).toThrow(/resources requires the client_credentials grant/);
+		});
+	});
+
+	describe("user flows cannot hold resource scopes", () => {
+		it("refuses a resource scope in a sign-in client's scopes", () => {
+			expect(() =>
+				oidcClientSchema.parse({
+					...validWebClient,
+					scopes: ["openid", "api:read"],
+				}),
+			).toThrow(/scopes holds user scopes only/);
 		});
 	});
 });

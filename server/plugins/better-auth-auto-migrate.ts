@@ -99,7 +99,10 @@ async function seedOidcClientsIfEnabled(): Promise<void> {
 		return;
 	}
 
-	await ensureOidcClientsSeeded(serverEnvWithOidc.OIDC_CLIENTS);
+	await ensureOidcClientsSeeded(
+		serverEnvWithOidc.OIDC_CLIENTS,
+		serverEnv.OIDC_RESOURCES ?? [],
+	);
 }
 
 export default async () => {
